@@ -1,6 +1,6 @@
 [project]
 name = "seed-vc-mw"
-description = "Seed-VC: Very quickly convert `speech` or `singing` into another person's voice, without changing the content rhythm"
+description = "Independently maintained ComfyUI integration for Seed-VC voice conversion"
 version = "1.0.1"
 license = {file = "LICENSE"}
 dependencies = []

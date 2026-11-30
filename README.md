@@ -1,8 +1,10 @@
-[中文](README-CN.md) | [English](README.md) 
+[中文](README-CN.md) | [English](README.md)
 
 # ComfyUI's Seed-VC Voice Conversion Node
 
 Very quickly convert `speech` or `singing` into another person's voice, without changing the content rhythm.
+
+> **Maintenance status:** This repository was created because the upstream source project is no longer being maintained. It independently maintains the ComfyUI integration and compatibility fixes so that Seed-VC can continue to run in current ComfyUI environments.
 
 ## 📣 Updates
 
@@ -11,6 +13,38 @@ Very quickly convert `speech` or `singing` into another person's voice, without 
 ## Usage
 
 ![image](https://github.com/billwuhao/ComfyUI_Seed-VC/blob/main/images/2025-06-05_01-43-33.png)
+
+### Node Guide
+
+This custom node package provides one node:
+
+| Node | Function |
+|---|---|
+| `Seed Voice Conversion` | Converts a source voice into the timbre of a reference voice while preserving the source speech or singing content. |
+
+Connect the source and reference outputs of `LoadAudio` to the node, then connect `audio` to an audio save or preview node.
+
+### Parameters
+
+| Parameter | Default | Recommended use | Effect |
+|---|---:|---|---|
+| Source audio | Required | A clear clip with little background noise | Determines the text, melody, timing, and source phrasing. |
+| Reference audio | Required | A clean, 3-10 second target voice clip | Determines the target timbre and speaking/singing style. |
+| Diffusion steps | `30` | `30` for most cases; `10-20` for preview; `40-60` for quality | More steps usually improve detail and stability, but increase generation time. Range: 1-200. |
+| Speed | `1.0` | Keep `1.0` unless duration must change | `< 1.0` shortens and speeds up; `> 1.0` lengthens and slows down. Range: 0.5-2.0. |
+| Inference CFG | `0.7` | `0.7` for balanced results | Lower values preserve the source more; higher values follow the reference timbre more strongly. Range: 0-1. |
+| F0 condition | `false` | Off for speech; on for singing | Preserves pitch/melody information; must be enabled for best singing conversion. |
+| Auto F0 adjust | `true` | Keep enabled for natural results | Adjusts the reference pitch range to match the source. |
+| Pitch shift | `0` | `0` when no manual transposition is needed | Shifts pitch by semitones. `+12` raises one octave and `-12` lowers one octave. Range: -24 to 24. |
+| Unload model | `true` | Keep enabled on low-VRAM systems | Releases the model and CUDA cache after execution. Disable only when repeated runs should keep the model resident in memory. |
+
+**Recommended presets**
+
+- **Speech:** 30 steps, speed 1.0, CFG 0.7, F0 off, Auto F0 on, pitch shift 0.
+- **Singing:** 30-50 steps, speed 1.0, CFG 0.7, F0 on, Auto F0 on, pitch shift adjusted to the desired key.
+- **Fast preview:** 10-20 steps, speed 1.0, CFG 0.7.
+
+**Output:** `AUDIO` containing the converted waveform and sample rate. Connect it to an audio save/preview node.
 
 ## Installation
 
@@ -76,6 +110,6 @@ Manually download the folders to the `ComfyUI\models\TTS` path:
     vocab.json
 ```
 
-## Acknowledgements
+## Original Project
 
-[seed-vc](https://github.com/Plachtaa/seed-vc)
+- [Seed-VC](https://github.com/Plachtaa/seed-vc) — the upstream project on which this ComfyUI integration is based.
