@@ -12,7 +12,7 @@
 
 ## 使用
 
-![image](https://github.com/billwuhao/ComfyUI_Seed-VC/blob/main/images/20261202_073916.png)
+![image](https://github.com/aslingguang/ComfyUI_Seed-VC/blob/main/images/20261202_073916.png)
 
 ### 节点说明
 
@@ -79,7 +79,7 @@
 
 ```
 cd ComfyUI/custom_nodes
-git clone https://github.com/billwuhao/ComfyUI_Seed-VC.git
+git clone https://github.com/aslingguang/ComfyUI_Seed-VC.git
 cd ComfyUI_Seed-VC
 pip install -r requirements.txt
 

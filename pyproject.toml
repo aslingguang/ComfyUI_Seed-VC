@@ -6,7 +6,7 @@ license = {file = "LICENSE"}
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/billwuhao/ComfyUI_Seed-VC"
+Repository = "https://github.com/aslingguang/ComfyUI_Seed-VC"
 #  Used by Comfy Registry https://comfyregistry.org
 
 [tool.comfy]
