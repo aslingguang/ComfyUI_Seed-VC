@@ -3,6 +3,9 @@ import torchaudio
 import librosa
 import numpy as np
 import yaml
+import math
+import gc
+import logging
 from transformers import AutoFeatureExtractor, WhisperModel
 import folder_paths
 import os
@@ -17,10 +20,16 @@ from seed_vc.modules.campplus.DTDNN import CAMPPlus
 from seed_vc.modules.bigvgan import bigvgan
 from seed_vc.modules.audio import mel_spectrogram
 from seed_vc.modules.rmvpe import RMVPE
+from seed_vc.audio_processing import (
+    apply_output_level,
+    restore_stereo,
+    select_active_section,
+)
 
 cache_dir = folder_paths.get_temp_directory()
 models_dir = folder_paths.models_dir
 model_path = os.path.join(models_dir, "TTS", "Seed-VC")
+logger = logging.getLogger(__name__)
 
 
 class SeedVCWrapper:
@@ -285,21 +294,37 @@ class SeedVCWrapper:
 
 
     @torch.no_grad()
-    def convert_voice(self, source, target, diffusion_steps=10, length_adjust=1.0,
-                     inference_cfg_rate=0.7, f0_condition=False, auto_f0_adjust=True,
-                     pitch_shift=0):
+    def convert_voice(
+        self,
+        source,
+        target,
+        diffusion_steps=30,
+        length_adjust=1.0,
+        inference_cfg_rate=0.7,
+        f0_condition=False,
+        auto_f0_adjust=True,
+        pitch_shift=0,
+        timbre_strength=1.0,
+        reference_seconds=10.0,
+        seed=0,
+        progress_callback=None,
+    ):
         """
         Convert both timbre and voice from source to target.
 
         Args:
             source: Path to source audio file
             target: Path to target audio file
-            diffusion_steps: Number of diffusion steps (default: 10)
+            diffusion_steps: Number of diffusion steps (default: 30)
             length_adjust: Length adjustment factor (default: 1.0)
             inference_cfg_rate: Inference CFG rate (default: 0.7)
             f0_condition: Whether to use F0 conditioning (default: False)
             auto_f0_adjust: Whether to automatically adjust F0 (default: True)
             pitch_shift: Pitch shift in semitones (default: 0)
+            timbre_strength: Blend from source timbre (0) to reference timbre (1).
+            reference_seconds: Maximum active reference duration, up to 25 seconds.
+            seed: Random seed for repeatable diffusion sampling.
+            progress_callback: Optional callback invoked after each generated chunk.
 
         Returns:
             the full audio as a numpy array
@@ -313,13 +338,26 @@ class SeedVCWrapper:
         max_context_window = sr // hop_length * 30
         overlap_wave_len = self.overlap_frame_len * hop_length
 
+        if not 1 <= diffusion_steps <= 200:
+            raise ValueError("diffusion_steps must be between 1 and 200.")
+        if not 0.5 <= length_adjust <= 2.0:
+            raise ValueError("length_adjust must be between 0.5 and 2.0.")
+        if not 0.0 <= inference_cfg_rate <= 1.0:
+            raise ValueError("inference_cfg_rate must be between 0 and 1.")
+        if not 0.0 <= timbre_strength <= 1.0:
+            raise ValueError("timbre_strength must be between 0 and 1.")
+        if not 1.0 <= reference_seconds <= 25.0:
+            raise ValueError("reference_seconds must be between 1 and 25 seconds.")
+
         # Load audio
         source_audio = librosa.load(source, sr=sr)[0]
         ref_audio = librosa.load(target, sr=sr)[0]
 
         # Process audio
         source_audio = torch.tensor(source_audio).unsqueeze(0).float().to(self.device)
-        ref_audio = torch.tensor(ref_audio[:sr * 25]).unsqueeze(0).float().to(self.device)
+        ref_audio = select_active_section(
+            torch.from_numpy(ref_audio), sr, reference_seconds
+        ).unsqueeze(0).to(self.device)
 
         # Resample to 16kHz for feature extraction
         ref_waves_16k = torchaudio.functional.resample(ref_audio, sr, 16000)
@@ -346,35 +384,57 @@ class SeedVCWrapper:
         )
         feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
         style2 = self.campplus_model(feat2.unsqueeze(0))
+        if timbre_strength < 1.0:
+            source_reference = select_active_section(
+                source_audio[0].detach(), sr, reference_seconds
+            ).unsqueeze(0)
+            source_reference_16k = torchaudio.functional.resample(
+                source_reference, sr, 16000
+            )
+            source_style_features = torchaudio.compliance.kaldi.fbank(
+                source_reference_16k,
+                num_mel_bins=80,
+                dither=0,
+                sample_frequency=16000,
+            )
+            source_style_features = source_style_features - source_style_features.mean(
+                dim=0, keepdim=True
+            )
+            source_style = self.campplus_model(
+                source_style_features.unsqueeze(0).to(self.device)
+            )
+            style2 = torch.lerp(source_style, style2, float(timbre_strength))
 
         # Process F0 if needed
         if f0_condition:
-            F0_ori = self.rmvpe.infer_from_audio(ref_waves_16k[0], thred=0.03)
-            F0_alt = self.rmvpe.infer_from_audio(converted_waves_16k[0], thred=0.03)
-
-            if self.device == "mps":
-                F0_ori = torch.from_numpy(F0_ori).float().to(self.device)[None]
-                F0_alt = torch.from_numpy(F0_alt).float().to(self.device)[None]
-            else:
-                F0_ori = torch.from_numpy(F0_ori).to(self.device)[None]
-                F0_alt = torch.from_numpy(F0_alt).to(self.device)[None]
+            F0_ori = torch.as_tensor(
+                self.rmvpe.infer_from_audio(ref_waves_16k[0], thred=0.03),
+                dtype=torch.float32,
+                device=self.device,
+            )[None]
+            F0_alt = torch.as_tensor(
+                self.rmvpe.infer_from_audio(converted_waves_16k[0], thred=0.03),
+                dtype=torch.float32,
+                device=self.device,
+            )[None]
 
             voiced_F0_ori = F0_ori[F0_ori > 1]
             voiced_F0_alt = F0_alt[F0_alt > 1]
-
-            log_f0_alt = torch.log(F0_alt + 1e-5)
-            voiced_log_f0_ori = torch.log(voiced_F0_ori + 1e-5)
-            voiced_log_f0_alt = torch.log(voiced_F0_alt + 1e-5)
-            median_log_f0_ori = torch.median(voiced_log_f0_ori)
-            median_log_f0_alt = torch.median(voiced_log_f0_alt)
-
-            # Shift alt log f0 level to ori log f0 level
-            shifted_log_f0_alt = log_f0_alt.clone()
-            if auto_f0_adjust:
-                shifted_log_f0_alt[F0_alt > 1] = log_f0_alt[F0_alt > 1] - median_log_f0_alt + median_log_f0_ori
-            shifted_f0_alt = torch.exp(shifted_log_f0_alt)
+            shifted_f0_alt = F0_alt.clone()
+            if auto_f0_adjust and voiced_F0_ori.numel() and voiced_F0_alt.numel():
+                median_log_f0_ori = torch.log(voiced_F0_ori + 1e-5).median()
+                median_log_f0_alt = torch.log(voiced_F0_alt + 1e-5).median()
+                voiced_mask = F0_alt > 1
+                shifted_f0_alt[voiced_mask] = torch.exp(
+                    torch.log(F0_alt[voiced_mask] + 1e-5)
+                    - median_log_f0_alt
+                    + median_log_f0_ori
+                )
             if pitch_shift != 0:
-                shifted_f0_alt[F0_alt > 1] = self.adjust_f0_semitones(shifted_f0_alt[F0_alt > 1], pitch_shift)
+                voiced_mask = F0_alt > 1
+                shifted_f0_alt[voiced_mask] = self.adjust_f0_semitones(
+                    shifted_f0_alt[voiced_mask], pitch_shift
+                )
         else:
             F0_ori = None
             F0_alt = None
@@ -390,35 +450,86 @@ class SeedVCWrapper:
 
         # Process in chunks for streaming
         max_source_window = max_context_window - mel2.size(2)
+        if max_source_window <= self.overlap_frame_len:
+            raise ValueError(
+                "Reference audio leaves too little room for conversion. "
+                "Use a shorter reference (up to 25 seconds)."
+            )
         processed_frames = 0
         generated_wave_chunks = []
         previous_chunk = None
 
-        # Generate chunk by chunk and stream the output
-        while processed_frames < cond.size(1):
-            chunk_cond = cond[:, processed_frames:processed_frames + max_source_window]
-            is_last_chunk = processed_frames + max_source_window >= cond.size(1)
-            cat_condition = torch.cat([prompt_condition, chunk_cond], dim=1)
+        progress_bar = None
+        try:
+            from comfy.utils import ProgressBar
 
-            with torch.autocast(device_type=self.device.type, dtype=torch.float16):
-                # Voice Conversion
-                vc_target = inference_module.cfm.inference(
-                    cat_condition,
-                    torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
-                    mel2, style2, None, diffusion_steps,
-                    inference_cfg_rate=inference_cfg_rate
-                )
-                vc_target = vc_target[:, :, mel2.size(-1):]
-
-            vc_wave = bigvgan_fn(vc_target.float())[0]
-
-            processed_frames, previous_chunk, should_break, full_audio = self._stream_wave_chunks(
-                vc_wave, processed_frames, vc_target, overlap_wave_len,
-                generated_wave_chunks, previous_chunk, is_last_chunk, sr
+            total_chunks = max(
+                1, math.ceil(cond.size(1) / max_source_window)
             )
+            progress_bar = ProgressBar(total_chunks)
+        except ImportError:
+            pass
 
-            if should_break:
-                return full_audio, sr
+        cuda_devices = []
+        if self.device.type == "cuda":
+            cuda_devices = [
+                self.device.index
+                if self.device.index is not None
+                else torch.cuda.current_device()
+            ]
+        with torch.random.fork_rng(devices=cuda_devices):
+            torch.random.default_generator.manual_seed(int(seed))
+            if cuda_devices:
+                with torch.cuda.device(cuda_devices[0]):
+                    torch.cuda.manual_seed(int(seed))
+            # Generate chunk by chunk and stream the output.
+            while processed_frames < cond.size(1):
+                chunk_cond = cond[
+                    :, processed_frames : processed_frames + max_source_window
+                ]
+                is_last_chunk = (
+                    processed_frames + max_source_window >= cond.size(1)
+                )
+                cat_condition = torch.cat([prompt_condition, chunk_cond], dim=1)
+
+                with torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.float16,
+                    enabled=self.device.type in {"cuda", "mps"},
+                ):
+                    vc_target = inference_module.cfm.inference(
+                        cat_condition,
+                        torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
+                        mel2,
+                        style2,
+                        None,
+                        diffusion_steps,
+                        inference_cfg_rate=inference_cfg_rate,
+                    )
+                    vc_target = vc_target[:, :, mel2.size(-1) :]
+
+                vc_wave = bigvgan_fn(vc_target.float())[0]
+                (
+                    processed_frames,
+                    previous_chunk,
+                    should_break,
+                    full_audio,
+                ) = self._stream_wave_chunks(
+                    vc_wave,
+                    processed_frames,
+                    vc_target,
+                    overlap_wave_len,
+                    generated_wave_chunks,
+                    previous_chunk,
+                    is_last_chunk,
+                    sr,
+                )
+                if progress_bar is not None:
+                    progress_bar.update(1)
+                if progress_callback is not None:
+                    progress_callback()
+                if should_break:
+                    return full_audio, sr
 
         return np.concatenate(generated_wave_chunks), sr
 
@@ -507,10 +618,10 @@ def cache_audio_tensor(
 SEEDVC = None
 class SeedVCRun:
     """
-    Convert the voice of a source audio clip to match a reference speaker while preserving the source speech or singing content.
+    将源语音或歌声转换为参考音色，同时尽量保留源音频内容与节奏。
 
-    Recommended starting settings: 30 diffusion steps, speed 1.0, CFG 0.7, F0 disabled for speech,
-    F0 enabled for singing, automatic F0 adjustment enabled, pitch shift 0 semitones.
+    推荐起始设置：扩散步数 30、时长倍率 1.0、CFG 0.7；
+    语音关闭基频条件，歌声开启基频条件，自动基频调整开启，音高偏移为 0。
     """
 
     @classmethod
@@ -518,92 +629,307 @@ class SeedVCRun:
         return {
             "required": {
                 "source_audio": ("AUDIO", {
-                    "tooltip": "Source voice / 源音频：选择要转换的声音；决定说话或演唱内容与时序。建议使用内容清晰、背景噪声少的 WAV 或 MP3。"
+                    "display_name": "源音频",
+                    "tooltip": "选择要转换的语音或歌声。它决定转换结果的内容、旋律和节奏；建议使用清晰、背景噪声少的音频。"
                 }),
                 "ref_audio": ("AUDIO", {
-                    "tooltip": "Reference voice / 参考音频：选择要模仿的目标音色。干净的 3-10 秒片段通常足够；参考音频的音色与说话风格会显著影响结果。"
+                    "display_name": "目标音色参考",
+                    "tooltip": "选择希望模仿的目标音色。建议使用干净、单人、约 5-15 秒的音频；音色和演唱/说话风格会影响结果。"
                 }),
                 "steps": ("INT", {
+                    "display_name": "扩散步数",
                     "default": 30,
                     "min": 1,
                     "max": 200,
                     "step": 1,
-                    "tooltip": "Diffusion steps / 扩散步数：推荐默认 30。步数越多通常细节越稳定但速度越慢；10-20 适合快速预览，40-60 适合追求质量，最高 200。"
+                    "tooltip": "推荐 30。增加步数通常会改善细节与稳定性，但会延长生成时间；快速预览可试 10-20，追求质量可试 40-60。范围 1-200。"
                 }),
                 "speed": ("FLOAT", {
+                    "display_name": "时长倍率",
                     "default": 1.0,
                     "min": 0.5,
                     "max": 2.0,
                     "step": 0.1,
-                    "tooltip": "Output duration / 音频倍速：推荐默认 1.0，保持源音频时长。小于 1.0 缩短并加快，大于 1.0 拉长并放慢；范围为 0.5-2.0。"
+                    "tooltip": "推荐 1.0 以保持源音频时长。小于 1.0 会缩短并加快，大于 1.0 会拉长并放慢；范围 0.5-2.0。"
                 }),
                 "inference_cfg_rate": ("FLOAT", {
+                    "display_name": "推理引导强度",
                     "default": 0.7,
                     "min": 0.0,
                     "max": 1.0,
                     "step": 0.1,
-                    "tooltip": "CFG guidance / 推理 CFG：推荐默认 0.7。数值越低越保留源音频特征，数值越高越贴近参考音色；范围为 0-1。"
+                    "tooltip": "推荐 0.7。数值较低时更保留源音频特征，数值较高时更贴近参考音色；范围 0-1。"
                 }),
                 "f0_condition": ("BOOLEAN", {
+                    "display_name": "启用基频条件",
                     "default": False,
-                    "tooltip": "F0 conditioning / 基频调整：普通语音建议关闭；演唱、需要保留旋律或音高变化时建议开启。"
+                    "tooltip": "普通语音建议关闭；转换歌声或需要保留旋律、音高变化时建议开启。"
                 }),
                 "auto_f0_adjust": ("BOOLEAN", {
+                    "display_name": "自动基频调整",
                     "default": True,
-                    "tooltip": "Automatic F0 adjustment / 自动基频调整：推荐开启，可使参考音色的音高范围更自然地匹配源音频。关闭后可更依赖手动升降调。"
+                    "tooltip": "推荐开启，使参考音色的音高范围更自然地匹配源音频。关闭后可更多依赖手动升降调。"
                 }),
                 "pitch_shift": ("INT", {
+                    "display_name": "音高偏移（半音）",
                     "default": 0,
                     "min": -24,
                     "max": 24,
                     "step": 1,
-                    "tooltip": "Pitch shift / 升降调：单位为半音，默认 0。+12 升高八度，-12 降低八度。范围为 -24 到 24，主要配合 F0 基频调整使用。"
+                    "tooltip": "单位为半音，默认 0。+12 升高八度，-12 降低八度；范围 -24 到 24，主要配合基频条件使用。"
                 }),
                 "unload_model": ("BOOLEAN", {
+                    "display_name": "任务后释放模型",
                     "default": True,
-                    "tooltip": "Unload model / 释放模型：推荐开启，任务结束后释放 Seed-VC 模型并清理 CUDA 缓存。关闭可保留模型以加快连续运行，但会占用显存。"
+                    "tooltip": "推荐开启。任务完成后释放 Seed-VC 模型和 CUDA 缓存；关闭可加快连续运行，但会占用更多显存。"
+                }),
+                "timbre_strength": ("FLOAT", {
+                    "display_name": "目标音色强度",
+                    "default": 1.0,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "tooltip": "1.0 完全使用参考音色，0.0 偏向源音色，中间值混合两者。低于 1.0 时需要额外分析源音色，推理会稍慢。"
+                }),
+                "reference_seconds": ("FLOAT", {
+                    "display_name": "参考片段时长（秒）",
+                    "default": 10.0,
+                    "min": 1.0,
+                    "max": 25.0,
+                    "step": 1.0,
+                    "tooltip": "从参考音频中截取能量较高的连续片段，范围 1-25 秒。建议 5-15 秒；过长会减少每个推理分块可用的源音频上下文并降低速度。"
+                }),
+                "seed": ("INT", {
+                    "display_name": "随机种子",
+                    "default": 0,
+                    "min": 0,
+                    "max": 9223372036854775807,
+                    "control_after_generate": True,
+                    "tooltip": "固定种子可复现相同输入的采样结果；若结果有局部瑕疵，可更换种子重试。"
+                }),
+                "output_gain_db": ("FLOAT", {
+                    "display_name": "输出增益（dB）",
+                    "default": 0.0,
+                    "min": -24.0,
+                    "max": 12.0,
+                    "step": 0.5,
+                    "tooltip": "在转换后调整音量，不改变模型内部音色；范围 -24 到 +12 dB。"
+                }),
+                "peak_protection": ("BOOLEAN", {
+                    "display_name": "峰值保护",
+                    "default": True,
+                    "tooltip": "若输出峰值超过上限，则整体降低音量以避免削波；不使用压缩或硬限幅。"
+                }),
+                "peak_ceiling_db": ("FLOAT", {
+                    "display_name": "峰值上限（dBFS）",
+                    "default": -1.0,
+                    "min": -12.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "tooltip": "峰值保护启用时的最大电平；推荐 -1 dBFS，为导出留出余量。"
                 }),
                 },
         }
 
-    CATEGORY = "🎤MW/MW-Seed-VC"
-    DESCRIPTION = "Convert source speech or singing to a reference speaker's voice. Recommended: 30 steps, speed 1.0, CFG 0.7, F0 OFF for speech or ON for singing, automatic F0 ON, pitch shift 0."
+    CATEGORY = "音频/语音转换/Seed-VC"
+    DESCRIPTION = "将源语音或歌声转换为参考音色。可调节音色强度、参考片段、采样种子和输出电平。"
     RETURN_TYPES = ("AUDIO",)
-    RETURN_NAMES = ("audio",)
+    RETURN_NAMES = ("转换音频",)
     OUTPUT_TOOLTIPS = (
-        "Converted audio in the ComfyUI AUDIO format. It keeps the source content and timing while applying the reference timbre.",
+        "Seed-VC 转换后的音频。",
     )
     FUNCTION = "run"
 
-    def run(self, source_audio, ref_audio, steps, speed, inference_cfg_rate, f0_condition, auto_f0_adjust, pitch_shift, unload_model):
+    def run(
+        self,
+        source_audio,
+        ref_audio,
+        steps,
+        speed,
+        inference_cfg_rate,
+        f0_condition,
+        auto_f0_adjust,
+        pitch_shift,
+        unload_model,
+        timbre_strength=1.0,
+        reference_seconds=10.0,
+        seed=0,
+        output_gain_db=0.0,
+        peak_protection=True,
+        peak_ceiling_db=-1.0,
+    ):
         global SEEDVC
         if SEEDVC is None:
             SEEDVC = SeedVCWrapper()
 
-        source_audio = cache_audio_tensor(cache_dir, source_audio["waveform"].squeeze(0), source_audio["sample_rate"])
-        ref_audio = cache_audio_tensor(cache_dir, ref_audio["waveform"].squeeze(0), ref_audio["sample_rate"])
-        audio, sr = SEEDVC.convert_voice(
-            source=source_audio,
-            target=ref_audio,
-            diffusion_steps=steps,
-            length_adjust=speed,
-            inference_cfg_rate=inference_cfg_rate,
-            f0_condition=f0_condition,
-            auto_f0_adjust=auto_f0_adjust,
-            pitch_shift=pitch_shift,
+        source_path = None
+        ref_path = None
+        try:
+            for name, audio_input in (
+                ("source_audio", source_audio),
+                ("ref_audio", ref_audio),
+            ):
+                waveform = audio_input.get("waveform")
+                if not isinstance(waveform, torch.Tensor):
+                    raise ValueError(f"{name} must contain a Torch waveform tensor.")
+                if waveform.ndim == 3 and waveform.shape[0] != 1:
+                    raise ValueError(
+                        f"{name} batch size must be 1; received {waveform.shape[0]}."
+                    )
+
+            source_path = cache_audio_tensor(
+                cache_dir,
+                source_audio["waveform"].squeeze(0),
+                source_audio["sample_rate"],
+            )
+            ref_path = cache_audio_tensor(
+                cache_dir,
+                ref_audio["waveform"].squeeze(0),
+                ref_audio["sample_rate"],
+            )
+            audio, sr = SEEDVC.convert_voice(
+                source=source_path,
+                target=ref_path,
+                diffusion_steps=steps,
+                length_adjust=speed,
+                inference_cfg_rate=inference_cfg_rate,
+                f0_condition=f0_condition,
+                auto_f0_adjust=auto_f0_adjust,
+                pitch_shift=pitch_shift,
+                timbre_strength=timbre_strength,
+                reference_seconds=reference_seconds,
+                seed=seed,
+            )
+            output = torch.from_numpy(audio).unsqueeze(0).unsqueeze(0)
+            output = apply_output_level(
+                output,
+                gain_db=output_gain_db,
+                peak_protection=peak_protection,
+                peak_ceiling_db=peak_ceiling_db,
+            )
+            return ({"waveform": output, "sample_rate": sr},)
+        finally:
+            for audio_path in (source_path, ref_path):
+                if audio_path and os.path.exists(audio_path):
+                    try:
+                        os.unlink(audio_path)
+                    except OSError as cleanup_error:
+                        logger.warning(
+                            "Could not remove temporary Seed-VC audio %s: %s",
+                            audio_path,
+                            cleanup_error,
+                        )
+            if unload_model:
+                SEEDVC = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+
+class SeedVCRestoreStereo:
+    DESCRIPTION = (
+        "将原音频的立体声侧声道恢复到转换后的人声周围。"
+        "这是确定性的中侧声道处理，不是 AI 生成的立体声。"
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "converted_audio": ("AUDIO", {
+                    "display_name": "转换后音频",
+                    "tooltip": "连接 Seed-VC 的转换结果；其中心声道将作为新的人声。"
+                }),
+                "original_audio": ("AUDIO", {
+                    "display_name": "原始源音频",
+                    "tooltip": "连接转换前的原始音频，用左右声道差恢复立体声空间信息。"
+                }),
+                "stereo_width": ("FLOAT", {
+                    "display_name": "立体声宽度（%）",
+                    "default": 100.0,
+                    "min": 0.0,
+                    "max": 200.0,
+                    "step": 5.0,
+                    "tooltip": "0% 输出双单声道，100% 保持原侧声道电平；高于 100% 会加宽声场。"
+                }),
+                "center_leak_reduction": ("FLOAT", {
+                    "display_name": "中置泄漏抑制（%）",
+                    "default": 100.0,
+                    "min": 0.0,
+                    "max": 100.0,
+                    "step": 5.0,
+                    "tooltip": "抑制原始中置声音泄漏到侧声道；若环境声或乐器变薄，可降低此值。"
+                }),
+                "side_highpass_hz": ("FLOAT", {
+                    "display_name": "侧声道高通（Hz）",
+                    "default": 100.0,
+                    "min": 0.0,
+                    "max": 1000.0,
+                    "step": 10.0,
+                    "tooltip": "仅过滤恢复侧声道的低频；设为 0 可保留低频立体声信息。"
+                }),
+                "side_lowpass_hz": ("FLOAT", {
+                    "display_name": "侧声道低通（Hz）",
+                    "default": 18000.0,
+                    "min": 1000.0,
+                    "max": 22050.0,
+                    "step": 100.0,
+                    "tooltip": "仅过滤恢复侧声道的高频，可用于减少高频噪声。"
+                }),
+                "peak_protection": ("BOOLEAN", {
+                    "display_name": "峰值保护",
+                    "default": True,
+                    "tooltip": "若输出超限则同步降低左右声道音量，避免削波。"
+                }),
+                "peak_ceiling_db": ("FLOAT", {
+                    "display_name": "峰值上限（dBFS）",
+                    "default": -1.0,
+                    "min": -12.0,
+                    "max": 0.0,
+                    "step": 0.1,
+                    "tooltip": "峰值保护启用时的最大电平；推荐 -1 dBFS。"
+                }),
+            }
+        }
+
+    CATEGORY = "音频/语音转换/Seed-VC"
+    RETURN_TYPES = ("AUDIO", "STRING")
+    RETURN_NAMES = ("立体声音频", "处理说明")
+    OUTPUT_TOOLTIPS = (
+        "包含转换后人声和恢复空间信息的立体声音频。",
+        "立体声恢复结果说明。",
+    )
+    FUNCTION = "restore"
+
+    def restore(
+        self,
+        converted_audio,
+        original_audio,
+        stereo_width,
+        center_leak_reduction,
+        side_highpass_hz,
+        side_lowpass_hz,
+        peak_protection,
+        peak_ceiling_db,
+    ):
+        return restore_stereo(
+            converted_audio=converted_audio,
+            original_audio=original_audio,
+            stereo_width_percent=stereo_width,
+            center_leak_reduction_percent=center_leak_reduction,
+            side_highpass_hz=side_highpass_hz,
+            side_lowpass_hz=side_lowpass_hz,
+            peak_protection=peak_protection,
+            peak_ceiling_db=peak_ceiling_db,
         )
-
-        if unload_model:
-            SEEDVC = None
-            torch.cuda.empty_cache()
-
-        return ({"waveform": torch.from_numpy(audio).unsqueeze(0).unsqueeze(0), "sample_rate": sr},)
 
 
 NODE_CLASS_MAPPINGS = {
-    "SeedVCRun": SeedVCRun
+    "SeedVCRun": SeedVCRun,
+    "SeedVCRestoreStereo": SeedVCRestoreStereo,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "SeedVCRun": "Seed Voice Conversion"
+    "SeedVCRun": "Seed-VC 语音转换",
+    "SeedVCRestoreStereo": "Seed-VC 立体声恢复",
 }
