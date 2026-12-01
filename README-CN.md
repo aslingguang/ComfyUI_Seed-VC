@@ -25,7 +25,7 @@
 
 ### 最简工作流
 
-默认示例 [workflow-examples/变声.json](workflow-examples/变声.json) 只包含源音频、目标参考音频、Seed-VC 转换、试听和保存节点：
+默认示例 [workflow-examples/Seed-VC音色转换.json](workflow-examples/Seed-VC音色转换.json) 只包含源音频、目标参考音频、Seed-VC 转换、试听和保存节点：
 
 ```text
 载入源音频 ───────────────┐

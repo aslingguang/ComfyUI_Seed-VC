@@ -25,7 +25,7 @@ This custom node package provides two Seed-VC-related nodes:
 
 ### Minimal workflow
 
-The default [workflow-examples/变声.json](workflow-examples/变声.json) contains only source audio, target reference audio, Seed-VC conversion, preview, and save nodes:
+The default [workflow-examples/Seed-VC音色转换.json](workflow-examples/Seed-VC音色转换.json) contains only source audio, target reference audio, Seed-VC conversion, preview, and save nodes:
 
 ```text
 Load source audio ─────────┐
